@@ -39,6 +39,7 @@ import {
 } from "./lib.ts";
 import { ingestRecords, type NormalizedRecord } from "./ingest.ts";
 import { summarize, inferenceAvailable } from "./inference.ts";
+import { curate, pickContext, mockPlan, type CurationPlan } from "./curate.ts";
 import {
   VAULT_DIRS,
   GITKEEP_DIRS,
@@ -974,6 +975,228 @@ async function cmdInit(args: ParsedArgs): Promise<number> {
 }
 
 // ---------------------------------------------------------------------------
+// Curation: apply an LLM (or mock) CurationPlan to the vault (deterministic)
+// ---------------------------------------------------------------------------
+
+async function loadSchema(): Promise<string> {
+  let s = "";
+  for (const f of ["_schema/conventions.md", "_schema/types.md"]) {
+    try {
+      s += (await Bun.file(path.join(VAULT_ROOT, f)).text()) + "\n\n";
+    } catch {
+      // schema file absent — fine
+    }
+  }
+  return s;
+}
+
+/** Commit the vault after an ingest, if (and only if) the vault is a git repo. */
+function gitCommitVault(message: string): void {
+  try {
+    const probe = Bun.spawnSync(["git", "-C", VAULT_ROOT, "rev-parse", "--is-inside-work-tree"]);
+    if (probe.exitCode !== 0) return; // not a git repo — skip silently
+    Bun.spawnSync(["git", "-C", VAULT_ROOT, "add", "-A"]);
+    Bun.spawnSync(["git", "-C", VAULT_ROOT, "commit", "-q", "-m", message]);
+  } catch {
+    // git unavailable — skip
+  }
+}
+
+/** Apply a CurationPlan: file the inbox note into PARA, weave links, ripple to related notes, log. */
+async function applyCuration(srcPath: string, plan: CurationPlan): Promise<string[]> {
+  const effects: string[] = [];
+  const note = await readNote(srcPath);
+  const today = todayIso();
+
+  setField(note, "summary", plan.summary);
+  setField(note, "type", isValidType(plan.type) ? plan.type : DEFAULT_TYPE);
+  setField(note, "updated", today);
+
+  const reviewTags = plan.flags.map((f) => `review/${f.reason}`);
+  const tags = [...new Set([...asArray(note.frontmatter.tags), ...plan.tags, ...reviewTags])];
+  setField(note, "tags", tags);
+
+  if (plan.flags.length > 0) {
+    setField(note, "review", plan.flags.map((f) => f.reason).join(", "));
+    effects.push(`flagged: ${plan.flags.map((f) => f.reason).join("/")}`);
+  } else if ("review" in note.frontmatter) {
+    delete note.frontmatter.review;
+    note.order = note.order.filter((k) => k !== "review");
+  }
+
+  const links = plan.links.filter((l) => l && l.length > 0);
+  if (links.length > 0 && !/(^|\n)Related:/.test(note.body)) {
+    note.body = `${note.body.trim()}\n\nRelated: ${links.map((l) => `[[${l}]]`).join(" · ")}`;
+  }
+
+  // File into the PARA destination, keeping the id stable.
+  const destDir = path.join(VAULT_ROOT, plan.destination);
+  mkdirSync(destDir, { recursive: true });
+  const destPath = uniquePath(path.join(destDir, path.basename(srcPath)));
+  await writeNote(destPath, note);
+  if (path.resolve(destPath) !== path.resolve(srcPath)) rmSync(srcPath, { force: true });
+  effects.push(`filed -> ${vaultRelative(destPath)} (${asString(note.frontmatter.type)})`);
+
+  // The multi-page ripple: append a back-linked line to each related note.
+  const selfId = asString(note.frontmatter.id);
+  for (const rel of plan.related) {
+    let relPath: string;
+    try {
+      relPath = await resolveNoteRef(rel.id);
+    } catch {
+      continue; // unknown related id — skip rather than fabricate
+    }
+    const relNote = await readNote(relPath);
+    const line = rel.addition.replace(/\s+/g, " ").trim();
+    if (line && !relNote.body.includes(line)) {
+      relNote.body = `${relNote.body.trim()}\n- ${line} ([[${selfId}]])`;
+      setField(relNote, "updated", today);
+      await writeNote(relPath, relNote);
+      effects.push(`updated -> ${vaultRelative(relPath)}`);
+    }
+  }
+
+  await appendLog(
+    "ingest",
+    `${selfId}: filed ${plan.destination}, ${plan.related.length} related, conf ${plan.confidence.toFixed(2)}` +
+      (plan.flags.length ? `, FLAGS ${plan.flags.map((f) => f.reason).join("/")}` : ""),
+  );
+  return effects;
+}
+
+// ---------------------------------------------------------------------------
+// Verb: ingest (the LLM wiki-maintainer pass — Karpathy's ingest)
+// ---------------------------------------------------------------------------
+
+const INGEST_HELP = `brain ingest [--limit N] [--dry-run] [--mock]
+
+The LLM curates inbox items into the permanent wiki: summarizes, types, tags,
+cross-links, files into PARA, ripples updates to related notes, and flags the
+uncertain ones (see 'brain review'). The model decides; file changes are applied
+deterministically and (if the vault is a git repo) committed per item.
+
+  --limit N    process at most N inbox items
+  --dry-run    show the plan(s) without writing anything
+  --mock       deterministic heuristic instead of the LLM (offline test)
+
+Needs ANTHROPIC_API_KEY unless --mock.`;
+
+async function cmdIngest(args: ParsedArgs): Promise<number> {
+  if (args.flags.help) {
+    out(INGEST_HELP);
+    return 0;
+  }
+  const limitRaw = flagStr(args, "limit");
+  const limit = limitRaw ? Math.max(1, parseInt(limitRaw, 10) || 0) : Infinity;
+  const dry = args.flags["dry-run"] === true;
+  const mock = args.flags.mock === true;
+
+  const all = await loadVault();
+  const inbox = all.filter((n) => n.path.split("/").includes("inbox"));
+  if (inbox.length === 0) {
+    out("inbox empty — nothing to ingest.");
+    return 0;
+  }
+  if (!inferenceAvailable() && !mock) {
+    err("ingest needs ANTHROPIC_API_KEY (the LLM curates). Set it in .env, or use --mock to test the apply pipeline offline.");
+    return 1;
+  }
+
+  const schema = await loadSchema();
+  const targets = inbox.slice(0, limit === Infinity ? inbox.length : limit);
+  out(`ingesting ${targets.length} inbox item(s)${mock ? " [mock]" : ""}${dry ? " [dry-run]" : ""}...`);
+
+  let filed = 0;
+  let flagged = 0;
+  let failed = 0;
+  for (const note of targets) {
+    let plan: CurationPlan;
+    try {
+      plan = mock ? mockPlan(note) : await curate(note, pickContext(note, all), schema);
+    } catch (e) {
+      err(`  skip ${note.id}: ${e instanceof Error ? e.message : String(e)}`);
+      failed++;
+      continue;
+    }
+
+    if (dry) {
+      out(
+        `  ${note.id} -> ${plan.destination} (${plan.type}, conf ${plan.confidence.toFixed(2)})` +
+          (plan.flags.length ? ` FLAGS: ${plan.flags.map((f) => f.reason).join(", ")}` : ""),
+      );
+      out(`     summary: ${plan.summary}`);
+      continue;
+    }
+
+    const effects = await applyCuration(note.path, plan);
+    filed++;
+    if (plan.flags.length) flagged++;
+    out(`  ${note.id}: ${effects.join("; ")}`);
+    gitCommitVault(`ingest: ${note.id}`);
+  }
+
+  if (!dry) out(`done: ${filed} filed, ${flagged} flagged, ${failed} failed.`);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Verb: review (list curator-flagged notes — pull-based, never forced)
+// ---------------------------------------------------------------------------
+
+const REVIEW_HELP = `brain review [--reason R]
+
+List notes the curator flagged (review: frontmatter / #review tags) so you can skim
+them when you want. Nothing forces you to act. --reason filters to one flag kind.`;
+
+async function cmdReview(args: ParsedArgs): Promise<number> {
+  if (args.flags.help) {
+    out(REVIEW_HELP);
+    return 0;
+  }
+  const only = flagStr(args, "reason");
+  const notes = await loadVault();
+  const flagged = notes.filter(
+    (n) => asString(n.frontmatter.review).trim().length > 0 || n.tags.some((t) => t.startsWith("review/")),
+  );
+  const rows = only
+    ? flagged.filter((n) => asString(n.frontmatter.review).includes(only) || n.tags.includes(`review/${only}`))
+    : flagged;
+
+  if (rows.length === 0) {
+    out(only ? `no notes flagged "${only}".` : "no flagged notes.");
+    return 0;
+  }
+  out(`${rows.length} flagged note(s):`);
+  for (const n of rows) {
+    const why = asString(n.frontmatter.review) || n.tags.filter((t) => t.startsWith("review/")).join(", ");
+    out(`  [${why}] ${vaultRelative(n.path)} — ${n.title}`);
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Verb: autopilot (sync modules, then ingest — the hands-off loop for cron)
+// ---------------------------------------------------------------------------
+
+const AUTOPILOT_HELP = `brain autopilot [--mock]
+
+The hands-off loop: run every ingestion module (sync), then let the LLM curate the
+inbox (ingest). Wire this into cron. Needs ANTHROPIC_API_KEY for the ingest step
+(unless --mock).`;
+
+async function cmdAutopilot(args: ParsedArgs): Promise<number> {
+  if (args.flags.help) {
+    out(AUTOPILOT_HELP);
+    return 0;
+  }
+  out("=== autopilot: sync modules ===");
+  const a = await cmdSync({ positionals: [], flags: {} });
+  out("=== autopilot: ingest inbox ===");
+  const b = await cmdIngest({ positionals: [], flags: args.flags.mock ? { mock: true } : {} });
+  return a || b;
+}
+
+// ---------------------------------------------------------------------------
 // Dispatcher
 // ---------------------------------------------------------------------------
 
@@ -990,6 +1213,9 @@ Verbs:
   lint    [--fix] [--strict]
   export
   sync    [module] [--dry-run]
+  ingest  [--limit N] [--dry-run] [--mock]
+  review  [--reason R]
+  autopilot [--mock]
 
 Run any verb with --help for details. Vault root: ${VAULT_ROOT}`;
 
@@ -1004,6 +1230,9 @@ const HANDLERS: Record<string, { run: Handler; booleans: Set<string> }> = {
   export: { run: cmdExport, booleans: new Set(["help"]) },
   sync: { run: cmdSync, booleans: new Set(["help", "dry-run"]) },
   init: { run: cmdInit, booleans: new Set(["help", "force"]) },
+  ingest: { run: cmdIngest, booleans: new Set(["help", "dry-run", "mock"]) },
+  review: { run: cmdReview, booleans: new Set(["help"]) },
+  autopilot: { run: cmdAutopilot, booleans: new Set(["help", "mock"]) },
 };
 
 async function main(): Promise<number> {
