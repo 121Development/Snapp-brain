@@ -1,0 +1,23 @@
+{
+  "name": "snapp-brain",
+  "version": "1.0.0",
+  "description": "Zero-dependency TypeScript CLI for a standalone, OKF-style personal-knowledge markdown vault.",
+  "type": "module",
+  "bin": {
+    "snapp-brain": "./brain.ts"
+  },
+  "scripts": {
+    "brain": "bun brain.ts",
+    "init": "bun brain.ts init",
+    "capture": "bun brain.ts capture",
+    "promote": "bun brain.ts promote",
+    "distill": "bun brain.ts distill",
+    "query": "bun brain.ts query",
+    "lint": "bun brain.ts lint",
+    "sync": "bun brain.ts sync",
+    "export": "bun brain.ts export"
+  },
+  "engines": {
+    "bun": ">=1.0.0"
+  }
+}

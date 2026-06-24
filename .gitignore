@@ -1,0 +1,3 @@
+.derived/
+node_modules/
+.env
