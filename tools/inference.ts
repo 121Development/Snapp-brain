@@ -49,7 +49,7 @@ export async function complete(prompt: string, opts: CompleteOpts = {}): Promise
       "anthropic-version": "2023-06-01",
     },
     body: JSON.stringify({
-      model: opts.model ?? DEFAULT_MODEL,
+      model: opts.model ?? ((process.env.BRAIN_MODEL ?? "").trim() || DEFAULT_MODEL),
       max_tokens: opts.maxTokens ?? 256,
       ...(opts.system ? { system: opts.system } : {}),
       messages: [{ role: "user", content: prompt }],

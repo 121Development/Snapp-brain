@@ -38,7 +38,7 @@ import {
   expandHome,
 } from "./lib.ts";
 import { ingestRecords, type NormalizedRecord } from "./ingest.ts";
-import { summarize, inferenceAvailable } from "./inference.ts";
+import { summarize, inferenceAvailable, complete } from "./inference.ts";
 import { curate, pickContext, mockPlan, type CurationPlan } from "./curate.ts";
 import {
   VAULT_DIRS,
@@ -1192,8 +1192,88 @@ async function cmdAutopilot(args: ParsedArgs): Promise<number> {
   out("=== autopilot: sync modules ===");
   const a = await cmdSync({ positionals: [], flags: {} });
   out("=== autopilot: ingest inbox ===");
-  const b = await cmdIngest({ positionals: [], flags: args.flags.mock ? { mock: true } : {} });
+  // Cost cap per run so a single autopilot pass can't fan out unbounded LLM calls.
+  const ingestFlags: Record<string, string | boolean> = { limit: "30" };
+  if (args.flags.mock) ingestFlags.mock = true;
+  const b = await cmdIngest({ positionals: [], flags: ingestFlags });
   return a || b;
+}
+
+// ---------------------------------------------------------------------------
+// Verb: ask (query the wiki; optionally file the answer back as a note)
+// ---------------------------------------------------------------------------
+
+const ASK_HELP = `brain ask "<question>" [--save] [--limit N]
+
+Synthesize an answer from your vault, citing notes in [[id]] form. With --save, the
+answer is filed back as a new idea note (Karpathy: "good answers become pages").
+Needs ANTHROPIC_API_KEY. --limit caps how many notes feed the synthesis (default 10).`;
+
+function rankByQuery(notes: IndexedNote[], q: string): IndexedNote[] {
+  const terms = new Set(q.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2));
+  return notes
+    .map((n) => {
+      const hay = `${n.title} ${n.summary} ${n.tags.join(" ")} ${n.body}`.toLowerCase();
+      let s = 0;
+      for (const t of terms) if (hay.includes(t)) s++;
+      return { n, s };
+    })
+    .filter((x) => x.s > 0)
+    .sort((a, b) => b.s - a.s)
+    .map((x) => x.n);
+}
+
+async function cmdAsk(args: ParsedArgs): Promise<number> {
+  if (args.flags.help) {
+    out(ASK_HELP);
+    return 0;
+  }
+  const q = args.positionals[0];
+  if (!q || q.trim().length === 0) throw new UsageError('ask needs a question: brain ask "<question>"');
+  if (!inferenceAvailable()) {
+    err("ask needs ANTHROPIC_API_KEY (synthesis is an LLM call). Set it in .env.");
+    return 1;
+  }
+
+  const limitRaw = flagStr(args, "limit");
+  const limit = limitRaw ? Math.max(1, parseInt(limitRaw, 10) || 10) : 10;
+  const ctx = rankByQuery(await loadVault(), q).slice(0, limit);
+  if (ctx.length === 0) {
+    out("no relevant notes found in the vault for that question.");
+    return 0;
+  }
+
+  const sources = ctx
+    .map((n) => `- [[${n.id}]] ${n.title}: ${n.summary}\n  ${n.body.replace(/\s+/g, " ").slice(0, 400)}`)
+    .join("\n");
+  const system =
+    "Answer the question using ONLY the provided notes. Cite the notes you use inline as [[id]]. " +
+    "If the notes don't cover it, say so plainly. Be concise and concrete.";
+  const answer = await complete(`NOTES:\n${sources}\n\nQUESTION: ${q}`, { system, maxTokens: 700 });
+  out(answer);
+
+  if (args.flags.save === true) {
+    const slug = slugify(q, 8) || "answer";
+    const today = todayIso();
+    const frontmatter: Frontmatter = {
+      id: `idea-${slug}`,
+      type: "idea",
+      title: q,
+      summary: answer.replace(/\s+/g, " ").slice(0, 160),
+      created: today,
+      updated: today,
+      tags: ["synthesized"],
+    };
+    const order = ["id", "type", "title", "summary", "created", "updated", "tags"];
+    const note: ParsedNote = { frontmatter, order, body: answer.trim(), hadFrontmatter: true };
+    const dir = path.join(VAULT_ROOT, "resources/ideas");
+    mkdirSync(dir, { recursive: true });
+    const dest = uniquePath(path.join(dir, `${slug}.md`));
+    await writeNote(dest, note);
+    await appendLog("ask", `saved idea-${slug}`);
+    out(`\nsaved -> ${vaultRelative(dest)}`);
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1215,6 +1295,7 @@ Verbs:
   sync    [module] [--dry-run]
   ingest  [--limit N] [--dry-run] [--mock]
   review  [--reason R]
+  ask     "<question>" [--save]
   autopilot [--mock]
 
 Run any verb with --help for details. Vault root: ${VAULT_ROOT}`;
@@ -1232,6 +1313,7 @@ const HANDLERS: Record<string, { run: Handler; booleans: Set<string> }> = {
   init: { run: cmdInit, booleans: new Set(["help", "force"]) },
   ingest: { run: cmdIngest, booleans: new Set(["help", "dry-run", "mock"]) },
   review: { run: cmdReview, booleans: new Set(["help"]) },
+  ask: { run: cmdAsk, booleans: new Set(["help", "save"]) },
   autopilot: { run: cmdAutopilot, booleans: new Set(["help", "mock"]) },
 };
 

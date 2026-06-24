@@ -46,7 +46,17 @@ bun tools/brain.ts <verb>     # every verb supports --help
 | `query "<terms>"` | ranked search; (re)builds `.derived/index.json` |
 | `lint [--fix] [--strict]` | health check: ids, types, links, orphans, summaries |
 | `sync [module]` | run ingestion modules |
+| `ingest` | the LLM curates inbox items into the wiki (summarize, type, tag, link, file, flag) |
+| `review [--reason R]` | list curator-flagged notes (`#review`) to skim when you want |
+| `ask "<q>" [--save]` | synthesize an answer from the vault; `--save` files it as a note |
+| `autopilot` | sync modules + ingest — the hands-off loop (for cron) |
 | `export` | emit an OKF bundle to `.derived/okf/` (standard markdown links) |
+
+## Autonomous curation (the LLM maintains the wiki)
+
+Per Karpathy's LLM-wiki, the model does the bookkeeping. Ingestion **modules** (and your manual `capture`) drop raw items into `inbox/`; then **`brain ingest`** has the LLM read each one and file it into the permanent wiki — writing the summary, assigning type + tags, cross-linking, rippling updates to related notes, and **flagging** anything uncertain. You stay the architect: source things, ask questions, and skim flags via **`brain review`** (or the `#review/*` tags in Obsidian). **`brain autopilot`** (sync + ingest) is the hands-off loop you put on a timer.
+
+The model decides; file changes are applied deterministically and committed per item (if the vault is a git repo), so every autonomous edit is a diff you can review or revert. AI verbs (`distill`, `ingest`, `ask`) call the Anthropic API with your own `ANTHROPIC_API_KEY` (set `BRAIN_MODEL` to pick the model); everything else is fully offline.
 
 ## Vault structure (PARA)
 
